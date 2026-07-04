@@ -1,49 +1,89 @@
-"""Order worker (PROTOTYPE).
-
-This is the quick version a teammate threw together to demo the happy path. It reads
-orders off the stream and charges the customer. It has not been run against real
-conditions — duplicate deliveries, restarts, or the payments service misbehaving.
-
-Your job: make this production-grade. See the README.
-"""
 import json
-import os
+import logging
+from typing import Any
 
 import redis
-import requests
 
-REDIS_URL = os.environ["REDIS_URL"]
-PAYMENTS_URL = os.environ["PAYMENTS_URL"]
-ORDERS_STREAM = "orders"
+from config import CONSUMER_NAME, REDIS_URL
+from ledger import already_processed, record_ledger_once
+from logging_config import configure_logging
+from payments import charge_with_retries
+from stream import (
+    ack_message,
+    claim_idle_messages,
+    ensure_group,
+    has_messages,
+    read_new_messages,
+    read_pending_messages,
+)
 
-r = redis.from_url(REDIS_URL, decode_responses=True)
+logger = logging.getLogger(__name__)
 
-
-def process(order):
-    # Charge the customer, then record it in the ledger.
-    resp = requests.post(
-        f"{PAYMENTS_URL}/charge",
-        json={"order_id": order["order_id"], "amount_cents": order["amount_cents"]},
-    )
-    resp.raise_for_status()
-
-    r.incrby(f"ledger:{order['customer_id']}", order["amount_cents"])
-    r.incr("processed_count")
-    print(f"processed {order['order_id']} for {order['customer_id']}", flush=True)
+redis_client = redis.from_url(REDIS_URL, decode_responses=True)
 
 
-def main():
-    print("worker started", flush=True)
-    last_id = "$"  # start from new messages
+def process_message(message_id: str, fields: dict[str, Any]) -> None:
+    """
+    Processes one order message.
+
+    The message is acknowledged only after the payment succeeds and the ledger
+    update completes. Redis-side idempotency prevents duplicate ledger updates
+    when messages are redelivered.
+    """
+    order = json.loads(fields["data"])
+    order_id = order["order_id"]
+    customer_id = order["customer_id"]
+    amount_cents = order["amount_cents"]
+
+    if already_processed(redis_client, order_id):
+        ack_message(redis_client, message_id)
+        logger.info("Duplicate ignored order_id=%s message_id=%s", order_id, message_id)
+        return
+
+    if not charge_with_retries(order):
+        logger.error(
+            "Payment failed after retries; leaving message pending order_id=%s message_id=%s",
+            order_id,
+            message_id,
+        )
+        return
+
+    inserted = record_ledger_once(redis_client, order)
+    ack_message(redis_client, message_id)
+
+    if inserted:
+        logger.info(
+            "Processed order_id=%s customer_id=%s amount_cents=%s message_id=%s",
+            order_id,
+            customer_id,
+            amount_cents,
+            message_id,
+        )
+    else:
+        logger.info("Order already recorded order_id=%s message_id=%s", order_id, message_id)
+
+
+def main() -> None:
+    configure_logging()
+    logger.info("Worker started consumer=%s", CONSUMER_NAME)
+
+    ensure_group(redis_client)
+
     while True:
-        resp = r.xread({ORDERS_STREAM: last_id}, count=10, block=5000)
-        if not resp:
+        response = read_pending_messages(redis_client)
+
+        if not has_messages(response):
+            response = claim_idle_messages(redis_client)
+
+        if not has_messages(response):
+            response = read_new_messages(redis_client)
+
+        if not has_messages(response):
             continue
-        for _stream, messages in resp:
-            for msg_id, fields in messages:
-                last_id = msg_id
-                order = json.loads(fields["data"])
-                process(order)
+
+        for _stream, messages in response:
+            for message_id, fields in messages:
+                process_message(message_id, fields)
 
 
 if __name__ == "__main__":
